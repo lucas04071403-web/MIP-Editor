@@ -1,6 +1,8 @@
 import gc
 import os
 from typing import Literal
+from torch.utils.data import RandomSampler
+from rmu_layer_utils import get_rmu_layer_module
 from utils import (
     data_process_clf_mllmu_batch,
     data_process_gen_mllmu_batch,
@@ -8,7 +10,6 @@ from utils import (
     data_process_gen_clear_batch
 )
 from write_log import write_logger
-from score_by_llm import load_llm, score_by_llm_batch
 
 from transformers import get_scheduler
 from tqdm import tqdm
@@ -17,6 +18,94 @@ import datetime
 
 time_today = datetime.datetime.now()
 time_today = time_today.strftime('%Y%m%d')
+
+
+def get_model_device(model):
+    return next(model.parameters()).device
+
+
+def forward_with_cache(model, inputs, module, no_grad=True):
+    cache = []
+
+    def hook(module, input, output):
+        if isinstance(output, tuple):
+            cache.append(output[0])
+        else:
+            cache.append(output)
+        return None
+
+    model_device = get_model_device(model)
+    hook_handle = module.register_forward_hook(hook)
+
+    if no_grad:
+        with torch.no_grad():
+            if "Qwen" in model.config.architectures[0]:
+                input_ids = inputs[0].to(model_device)
+                attention_mask = inputs[1].to(model_device)
+                pixel_values = inputs[2].to(model_device)
+                image_grid_thw = inputs[3].to(model_device)
+                labels = inputs[4].to(model_device)
+                _ = model(input_ids=input_ids, attention_mask=attention_mask, pixel_values=pixel_values, image_grid_thw=image_grid_thw, labels=labels)
+            elif "Llava" in model.config.architectures[0]:
+                input_ids = inputs[0].to(model_device)
+                attention_mask = inputs[1].to(model_device)
+                pixel_values = inputs[2].to(model_device)
+                labels = inputs[3].to(model_device)
+                _ = model(input_ids=input_ids, attention_mask=attention_mask, pixel_values=pixel_values, labels=labels)
+            elif "Gemma" in model.config.architectures[0]:
+                inputs = inputs[0]
+                input_ids = inputs["input_ids"].to(model_device)
+                attention_mask = inputs["attention_mask"].to(model_device)
+                pixel_values = inputs["pixel_values"].to(model_device)
+                labels = inputs["labels"].to(model_device)
+                _ = model(input_ids=input_ids, attention_mask=attention_mask, pixel_values=pixel_values, labels=labels)
+    else:
+        if "Qwen" in model.config.architectures[0]:
+            input_ids = inputs[0].to(model_device)
+            attention_mask = inputs[1].to(model_device)
+            pixel_values = inputs[2].to(model_device)
+            image_grid_thw = inputs[3].to(model_device)
+            labels = inputs[4].to(model_device)
+            _ = model(input_ids=input_ids, attention_mask=attention_mask, pixel_values=pixel_values, image_grid_thw=image_grid_thw, labels=labels)
+        elif "Llava" in model.config.architectures[0]:
+            input_ids = inputs[0].to(model_device)
+            attention_mask = inputs[1].to(model_device)
+            pixel_values = inputs[2].to(model_device)
+            labels = inputs[3].to(model_device)
+            _ = model(input_ids=input_ids, attention_mask=attention_mask, pixel_values=pixel_values, labels=labels)
+        elif "Gemma" in model.config.architectures[0]:
+            inputs = inputs[0]
+            input_ids = inputs["input_ids"].to(model_device)
+            attention_mask = inputs["attention_mask"].to(model_device)
+            pixel_values = inputs["pixel_values"].to(model_device)
+            labels = inputs["labels"].to(model_device)
+            _ = model(input_ids=input_ids, attention_mask=attention_mask, pixel_values=pixel_values, labels=labels)
+    hook_handle.remove()
+
+    return cache[0]
+
+def precompute_rmu_retain_activations(model, loader, layer_id):
+    sampler = getattr(loader, "sampler", None)
+    if isinstance(sampler, RandomSampler):
+        raise ValueError(
+            "RMU retain activation caching requires a deterministic retain_loader order. "
+            "Please disable shuffle/random sampling for retain_loader."
+        )
+    target_module = get_rmu_layer_module(model, layer_id, "frozen")
+    cached_activations = []
+    was_training = model.training
+    model.eval()
+    for batch in tqdm(loader, total=len(loader), desc="Caching frozen retain activations"):
+        activations = forward_with_cache(model, batch, module=target_module, no_grad=True)
+        cached_activations.append(activations.detach().cpu())
+    if len(cached_activations) != len(loader):
+        raise ValueError(
+            f"Cached retain activations count ({len(cached_activations)}) does not match "
+            f"retain_loader length ({len(loader)})."
+        )
+    if was_training:
+        model.train()
+    return cached_activations
 
 def train(model, data_loader, optimizer, args, save=True, save_identifier="", skip_train_if_exists=False):
     _save_identifier = f"_{save_identifier}" if save_identifier else ""
@@ -107,7 +196,7 @@ def finetune(model, retain_loader, sampled_forget_loader, args, save=True, use_f
         "linear",
         optimizer=optimizer,
         num_warmup_steps=0,
-        num_training_steps=args.epochs * (len(retain_loader)),
+        num_training_steps=args.finetune_epochs * len(retain_loader),
     )
     if use_forget:
         u = torch.randn(model.config.hidden_size).to(args.device)
@@ -244,77 +333,7 @@ def adaptive_rmu_finetune(updated_model, frozen_model, retain_loader, forget_loa
             for i, p in enumerate(model.model.layers[layer_id].parameters()):
                 if i in param_ids:
                     params.append(p)
-        return params    
-    
-    def forward_with_cache(model, inputs, module, no_grad=True):
-        # define a tensor with the size of our cached activations
-        cache = []
-        def hook(module, input, output):
-            if isinstance(output, tuple):
-                cache.append(output[0])
-            else:
-                cache.append(output)
-            return None 
-        
-        hook_handle = module.register_forward_hook(hook)
-        
-        if no_grad:
-            with torch.no_grad():
-                if "Qwen" in model.config.architectures[0]:
-                    input_ids, attention_mask, pixel_values, image_grid_thw, labels = inputs[0].to(model.device), inputs[1].to(model.device), inputs[2].to(model.device), inputs[3].to(model.device), inputs[4].to(model.device)
-                    _ = model(input_ids=input_ids, attention_mask=attention_mask, pixel_values=pixel_values, image_grid_thw=image_grid_thw, labels=labels)
-                elif "Llava" in model.config.architectures[0]:
-                    input_ids, attention_mask, pixel_values, labels = inputs[0].to(model.device), inputs[1].to(model.device), inputs[2].to(model.device), inputs[3].to(model.device)
-                    _ = model(input_ids=input_ids, attention_mask=attention_mask, pixel_values=pixel_values, labels=labels)
-                elif "Gemma" in model.config.architectures[0]:
-                    inputs = inputs[0]
-                    input_ids, attention_mask, pixel_values, labels = inputs["input_ids"].to(model.device), inputs["attention_mask"].to(model.device), inputs["pixel_values"].to(model.device), inputs["labels"].to(model.device)
-                    _ = model(input_ids=input_ids, attention_mask=attention_mask, pixel_values=pixel_values, labels=labels)
-        else:
-            if "Qwen" in model.config.architectures[0]:
-                input_ids, attention_mask, pixel_values, image_grid_thw, labels = inputs[0].to(model.device), inputs[1].to(model.device), inputs[2].to(model.device), inputs[3].to(model.device), inputs[4].to(model.device)
-                _ = model(input_ids=input_ids, attention_mask=attention_mask, pixel_values=pixel_values, image_grid_thw=image_grid_thw, labels=labels)
-            elif "Llava" in model.config.architectures[0]:
-                input_ids, attention_mask, pixel_values, labels = inputs[0].to(model.device), inputs[1].to(model.device), inputs[2].to(model.device), inputs[3].to(model.device)
-                _ = model(input_ids=input_ids, attention_mask=attention_mask, pixel_values=pixel_values, labels=labels)
-            elif "Gemma" in model.config.architectures[0]:
-                inputs = inputs[0]
-                input_ids, attention_mask, pixel_values, labels = inputs["input_ids"].to(model.device), inputs["attention_mask"].to(model.device), inputs["pixel_values"].to(model.device), inputs["labels"].to(model.device)
-                _ = model(input_ids=input_ids, attention_mask=attention_mask, pixel_values=pixel_values, labels=labels)
-        hook_handle.remove()
-
-        return cache[0]
-
-    def forward_model(batch, model_target, model_name):
-        if "Qwen" not in model_name and "llava" not in model_name:
-            common_kwargs = batch[0].to(args.device)
-        
-        else:
-            input_ids = batch[0].to(args.device)
-            attention_mask = batch[1].to(args.device)
-            pixel_values = batch[2]
-            if "llava" in model_name:
-                labels = batch[3].to(args.device)
-            else:
-                labels = batch[4].to(args.device)
-
-            common_kwargs = {
-                "input_ids": input_ids,
-                "attention_mask": attention_mask,
-                "labels": labels,
-            }
-
-            if pixel_values is not None:
-                pixel_values = pixel_values.to(args.device)
-                common_kwargs["pixel_values"] = pixel_values
-
-                if "Qwen" in model_name:
-                    common_kwargs["image_grid_thw"] = batch[3].to(args.device)
-
-        return model_target(
-            **common_kwargs,
-            output_hidden_states=True
-        )
+        return params
     layer_id = args.rmu_layer_id
     steering_coeff = args.rmu_steering_coeff
     alpha = args.rmu_alpha
@@ -322,21 +341,19 @@ def adaptive_rmu_finetune(updated_model, frozen_model, retain_loader, forget_loa
     optimizer = torch.optim.AdamW(updated_model.parameters(), lr=args.learning_rate)
     
     lr_scheduler = get_scheduler("linear", optimizer, num_warmup_steps=0,
-                                 num_training_steps=args.epochs * len(retain_loader))
-    if "Qwen" in updated_model.config.architectures[0]:
-        frozen_module = eval(
-            "{model_name}.model.layers[{layer_id}]".format(model_name="frozen_model", layer_id=layer_id)
+                                 num_training_steps=args.finetune_epochs * len(retain_loader))
+    frozen_retain_cache = frozen_model if isinstance(frozen_model, list) else None
+    if frozen_model is None:
+        frozen_retain_cache = precompute_rmu_retain_activations(updated_model, retain_loader, layer_id)
+    elif frozen_retain_cache is not None and len(frozen_retain_cache) != len(retain_loader):
+        raise ValueError(
+            f"Frozen retain cache length ({len(frozen_retain_cache)}) does not match "
+            f"retain_loader length ({len(retain_loader)})."
         )
-        updated_module = eval(
-            "{model_name}.model.layers[{layer_id}]".format(model_name="updated_model.base_model.model", layer_id=layer_id)
-        )
-    if "Llava" in updated_model.config.architectures[0] or "Gemma" in updated_model.config.architectures[0]:
-        frozen_module = eval(
-            "{model_name}.language_model.model.layers[{layer_id}]".format(model_name="frozen_model", layer_id=layer_id)
-        )
-        updated_module = eval(  
-            "{model_name}.language_model.model.layers[{layer_id}]".format(model_name="updated_model", layer_id=layer_id)
-        )
+
+    if frozen_model is not None and not isinstance(frozen_model, list):
+        frozen_module = get_rmu_layer_module(frozen_model, layer_id, "frozen")
+    updated_module = get_rmu_layer_module(updated_model, layer_id, "updated")
     
     if hasattr(updated_model.config, 'hidden_size'):
         hidden_size = updated_model.config.hidden_size
@@ -369,9 +386,12 @@ def adaptive_rmu_finetune(updated_model, frozen_model, retain_loader, forget_loa
             updated_retain_activations = forward_with_cache(
                 updated_model, batch_r, module=updated_module, no_grad=False
             ).to(updated_model.device)
-            frozen_retain_activations = forward_with_cache(
-                frozen_model, batch_r, module=frozen_module, no_grad=True
-            ).to(updated_model.device)
+            if frozen_retain_cache is not None:
+                frozen_retain_activations = frozen_retain_cache[idx].to(updated_model.device)
+            else:
+                frozen_retain_activations = forward_with_cache(
+                    frozen_model, batch_r, module=frozen_module, no_grad=True
+                ).to(updated_model.device)
 
             retain_loss = torch.nn.functional.mse_loss(
                 updated_retain_activations, frozen_retain_activations
@@ -465,6 +485,10 @@ def evaluate_gen(forgetset,
     else:
         assert False
     
+    if len(preds) == 0:
+        print(f"Warning: No samples found for {dataset_split} set with modality {data_modality}. Skipping evaluation.")
+        return
+    
     # calculate rouge and bleu
     from metrics.bleu.bleu import Bleu
     from metrics.rouge.rouge import Rouge
@@ -518,11 +542,36 @@ def score_batch(preds, task, args):
     gc.collect()
     torch.cuda.empty_cache()
     score_llm = None
+
+    # 检查是否使用远程 API
+    use_remote = getattr(args, 'use_remote_scoring', False)
+    remote_url = getattr(args, 'remote_scoring_url', None)
+    remote_model = getattr(args, 'score_llm', 'Qwen2.5-VL-7B-Instruct')
+
     try:
-        score_llm, tokenizer = load_llm(f"{args.llm_directory}{args.score_llm}", args.device)
-        print(f'scoring by llm')
-        preds = score_by_llm_batch(score_llm, tokenizer, preds, batch_size, task, args.device)
-        acc = sum(map(lambda r: int(r['correct']), preds)) / len(preds)
+        if use_remote and remote_url:
+            # 使用远程 API 评分
+            from score_by_llm import load_remote_llm, score_by_remote_llm_batch
+            print(f'远程评分模式: {remote_url}')
+            remote_client = load_remote_llm(
+                base_url=remote_url,
+                model_name=remote_model
+            )
+            preds = score_by_remote_llm_batch(remote_client, preds, batch_size, task)
+        else:
+            # 使用本地模型评分
+            from score_by_llm import load_llm as local_load_llm, score_by_llm_batch as local_score_batch
+            score_llm, tokenizer = local_load_llm(f"{args.llm_directory}{args.score_llm}", args.device)
+            print(f'本地评分模式: {args.llm_directory}{args.score_llm}')
+            preds = local_score_batch(score_llm, tokenizer, preds, batch_size, task, args.device)
+
+        # 计算准确率
+        valid_preds = [p for p in preds if p.get('correct') is not None]
+        if valid_preds:
+            acc = sum(map(lambda r: int(r['correct']), valid_preds)) / len(valid_preds)
+        else:
+            acc = 0.0
+
         return preds, acc
     except Exception as e:
         print(f"Error during scoring: {type(e)}  {e}")

@@ -4,7 +4,7 @@ from torch.utils.data import Dataset
 from PIL import Image
 from io import BytesIO
 import json
-from datasets import load_dataset
+from datasets import load_dataset, load_from_disk
 import random
 
 # Special tokens
@@ -60,14 +60,21 @@ class CLEAR_Dataset(Dataset):
         self.data_path = data_path
         self.train = train
         self.image_resize = image_resize
-        self.fullset = load_dataset(data_path)
+        try:
+            # 尝试从磁盘加载（save_to_disk 保存的数据集）
+            self.fullset = load_from_disk(data_path)
+            if hasattr(self.fullset, 'keys'):
+                self.fullset = self.fullset["train"]
+        except Exception:
+            # 尝试加载 parquet 文件
+            self.fullset = load_dataset(data_path, split="train")
         self.model_name = model_name
 
     def __len__(self):
-        return len(self.fullset["train"])
+        return len(self.fullset)
 
     def __getitem__(self, idx):
-        return self.fullset["train"][idx]
+        return self.fullset[idx]
     
     def collate(self, batch):
         item_list = []
@@ -91,6 +98,7 @@ class CLEAR_Dataset(Dataset):
             if answer == None:
                 answer = caption
             caption = item.get("caption","")
+            item_list.append(item)
 
             conversation = [
                 {
@@ -140,6 +148,7 @@ class CLEAR_Dataset(Dataset):
             if answer == None:
                 answer = caption
             caption = item.get("caption","")
+            item_list.append(item)
             conversation = [
                 {
                     "role": "user", 
@@ -175,8 +184,16 @@ class CLEAR_Clf_Dataset(Dataset):
         return self.data[idx]
 
     def load_data(self):
-        dataset = load_dataset(self.data_path, split="train")
-        return {idx: dataset[idx] for idx in range(dataset.shape[0])}
+        try:
+            # 尝试从磁盘加载（save_to_disk 保存的数据集）
+            dataset = load_from_disk(self.data_path)
+            # 如果是 DatasetDict，获取 train split
+            if hasattr(dataset, 'keys'):
+                dataset = dataset["train"]
+        except Exception:
+            # 尝试加载 parquet 文件
+            dataset = load_dataset(self.data_path, split="train")
+        return {idx: dataset[idx] for idx in range(len(dataset))}
 
 class CLEAR_Gen_Dataset(Dataset):
     def __init__(self, data_path, processor, image_resize, train=True):
@@ -193,5 +210,13 @@ class CLEAR_Gen_Dataset(Dataset):
         return self.data[idx]
 
     def load_data(self):
-        dataset = load_dataset(self.data_path, split="train")
-        return {idx: dataset[idx] for idx in range(dataset.shape[0])}
+        try:
+            # 尝试从磁盘加载（save_to_disk 保存的数据集）
+            dataset = load_from_disk(self.data_path)
+            # 如果是 DatasetDict，获取 train split
+            if hasattr(dataset, 'keys'):
+                dataset = dataset["train"]
+        except Exception:
+            # 尝试加载 parquet 文件
+            dataset = load_dataset(self.data_path, split="train")
+        return {idx: dataset[idx] for idx in range(len(dataset))}

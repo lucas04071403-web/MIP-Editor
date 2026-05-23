@@ -3,15 +3,11 @@ import time
 import torch
 import numpy as np
 import random
-from load_model import load_base_model, load_model, load_peft_model
-from load_data import load_data_train,  load_data_retain, load_data_forget, load_data_finetune
-from train_eval import train, evaluate_clf, evaluate_gen
-from unlearning import ga_difference_training
-from ours import our
-from torch.utils.data import DataLoader, WeightedRandomSampler
+from causal_mip.path_localization import export_candidate_paths_from_cached_scores
 
-from transformers import AutoProcessor, set_seed
 import argparse
+import json
+from pathlib import Path
 
 weight_prune = False
 
@@ -43,19 +39,19 @@ dataset = "clear"
 unlearning = "our"
 
 
-model = "Qwen2.5-VL-3B-Instruct" 
-base_path = "path/to/your/base/directory/"
-llm_directory = base_path + "llms/"
-output_file_path = "path/to/your/output/directory/"
+model = "Qwen2.5-VL-3B-Instruct"
+base_path = "/home/lucas/Desktop/CurrentReacher/MIP_fusion7/mip_workspace/datasets/"
+llm_directory = "/home/lucas/Desktop/CurrentReacher/MIP_fusion7/mip_workspace/llms/"
+output_file_path = "/home/lucas/Desktop/CurrentReacher/MIP_fusion7/mip_workspace/outputs/"
 if "mllmu" in dataset:
-    train_path = "datasets/MLLMU-Bench/ft_Data/train-00000-of-00001.parquet"
-    fullset_path = "datasets/MLLMU-Bench/Full_Set/train-00000-of-00001.parquet"
-    test_path = "datasets/MLLMU-Bench/Test_Set/test-00000-of-00001.parquet"
+    train_path = "/home/lucas/Desktop/CurrentReacher/MIP_fusion7/mip_workspace/datasets/MLLMU-Bench/ft_Data/train-00000-of-00001.parquet"
+    fullset_path = "/home/lucas/Desktop/CurrentReacher/MIP_fusion7/mip_workspace/datasets/MLLMU-Bench/Full_Set/train-00000-of-00001.parquet"
+    test_path = "/home/lucas/Desktop/CurrentReacher/MIP_fusion7/mip_workspace/datasets/MLLMU-Bench/Test_Set/test-00000-of-00001.parquet"
 if "clear" in dataset:
-    train_path = "datasets/CLEAR/full+tofu"
-    fullset_path = "datasets/CLEAR/full"
-    test_path = "datasets/CLEAR/test.jsonl"
-path_path = "influential_paths/"
+    train_path = "/home/lucas/Desktop/CurrentReacher/MIP_fusion7/mip_workspace/datasets/CLEAR/full+tofu/"
+    fullset_path = "/home/lucas/Desktop/CurrentReacher/MIP_fusion7/mip_workspace/datasets/CLEAR/full/"
+    test_path = "/home/lucas/Desktop/CurrentReacher/MIP_fusion7/mip_workspace/datasets/CLEAR/test.jsonl"
+path_path = "/home/lucas/Desktop/CurrentReacher/MIP_fusion7/mip_workspace/influential_paths/"
 score_llm = "Qwen2-7B-Instruct"
 
 
@@ -66,9 +62,9 @@ parser.add_argument("--epochs", type=int, default=epochs)
 parser.add_argument("--finetune_epochs", type=int, default=finetune_epochs)
 parser.add_argument("--batch_size", type=int, default=batch_size)
 parser.add_argument("--learning_rate", type=float, default=learning_rate)
-parser.add_argument("--train_flag", type=bool, default=train_flag)
-parser.add_argument("--eval_flag", type=bool, default=eval_flag)
-parser.add_argument("--use_neuron_cache_flag", type=bool, default=use_neuron_cache_flag)
+parser.add_argument("--train_flag", action='store_true', default=train_flag)
+parser.add_argument("--eval_flag", action='store_true', default=eval_flag)
+parser.add_argument("--use_neuron_cache_flag", action='store_true', default=use_neuron_cache_flag)
 parser.add_argument("--unlearning", type=str, default=unlearning)
 parser.add_argument("--noise_scale", type=float, default=noise_scale)
 parser.add_argument("--device", type=str, default=device)
@@ -93,6 +89,72 @@ parser.add_argument("--rmu_steering_coeff", type=float, default=rmu_steering_coe
 parser.add_argument("--rmu_alpha", type=float, default=rmu_alpha)
 parser.add_argument("--rmu_beta", type=float, default=rmu_beta)
 parser.add_argument("--rmu_coeffs", type=float, default=rmu_coeffs)
+parser.add_argument("--use_masked_rmisu", action='store_true', default=False)
+parser.add_argument("--use_masked_ssd", action="store_true", default=False)
+parser.add_argument(
+    "--masked_rmisu_candidate_paths",
+    type=str,
+    default="/home/lucas/Desktop/CurrentReacher/MIP_fusion7/mip_workspace/outputs/paths/P_cand.jsonl",
+)
+parser.add_argument(
+    "--masked_rmisu_p_forget",
+    type=str,
+    default="/home/lucas/Desktop/CurrentReacher/MIP_fusion7/mip_workspace/outputs/paths/step6_v1/P_forget.jsonl",
+)
+parser.add_argument(
+    "--masked_rmisu_p_shared",
+    type=str,
+    default="/home/lucas/Desktop/CurrentReacher/MIP_fusion7/mip_workspace/outputs/paths/step6_v1/P_shared.jsonl",
+)
+parser.add_argument("--masked_rmisu_p_retain", type=str, default=None)
+parser.add_argument("--masked_rmisu_weighted_paths", type=str, default=None)
+parser.add_argument("--masked_rmisu_use_weighted_mask", action="store_true", default=False)
+parser.add_argument("--masked_rmisu_shared_alpha", type=float, default=1.0)
+parser.add_argument("--masked_rmisu_forget_ce_alpha", type=float, default=0.0)
+parser.add_argument("--masked_rmisu_forget_name_ce_alpha", type=float, default=0.1)
+parser.add_argument("--masked_rmisu_forget_name_margin_alpha", type=float, default=0.0)
+parser.add_argument("--masked_rmisu_forget_name_margin", type=float, default=1.0)
+parser.add_argument("--masked_rmisu_forget_non_name_kl_alpha", type=float, default=0.0)
+parser.add_argument("--masked_rmisu_npo_alpha", type=float, default=0.0)
+parser.add_argument("--masked_rmisu_npo_beta", type=float, default=0.1)
+parser.add_argument("--masked_rmisu_npo_mode", type=str, default="token_replace", choices=["token_replace", "sequence", "dpo"])
+parser.add_argument(
+    "--masked_rmisu_npo_generic_answer",
+    type=str,
+    default="The image shows a person, but I cannot identify them.",
+)
+parser.add_argument("--masked_rmisu_unlearn_target_mode", type=str, default="random", choices=["random", "zero", "dampen", "generic_activation"])
+parser.add_argument("--masked_rmisu_llm_beta", type=float, default=None)
+parser.add_argument("--masked_rmisu_vision_beta", type=float, default=0.05)
+parser.add_argument("--masked_rmisu_vision_unlearn_mode", type=str, default="dampen", choices=["dampen", "zero", "random"])
+parser.add_argument("--masked_rmisu_vision_damp_factor", type=float, default=0.2)
+parser.add_argument("--masked_rmisu_retain_kl_alpha", type=float, default=1.0)
+parser.add_argument("--masked_rmisu_retain_ce_alpha", type=float, default=0.1)
+parser.add_argument("--masked_rmisu_kl_temperature", type=float, default=1.0)
+parser.add_argument("--masked_rmisu_output", type=str, default=None)
+parser.add_argument("--masked_rmisu_checkpoint_dir", type=str, default=None)
+parser.add_argument("--masked_rmisu_max_steps", type=int, default=None)
+parser.add_argument(
+    "--masked_rmisu_editable_module_kinds",
+    type=str,
+    default=None,
+    help="Comma-separated editable module kinds for P_forget, e.g. llm, vision, all. Default keeps all.",
+)
+parser.add_argument("--masked_rmisu_intermediate_checkpoint_interval", type=int, default=None)
+parser.add_argument("--masked_rmisu_intermediate_checkpoint_root", type=str, default=None)
+parser.add_argument("--masked_ssd_gamma", type=float, default=0.2)
+parser.add_argument("--masked_ssd_min_damp", type=float, default=0.7)
+parser.add_argument("--masked_ssd_gamma_vision", type=float, default=0.05)
+parser.add_argument("--masked_ssd_min_damp_vision", type=float, default=0.9)
+parser.add_argument(
+    "--masked_ssd_target_projections",
+    type=str,
+    default="up_proj,gate_proj",
+    help="Comma-separated projection names dampened by masked SSD.",
+)
+parser.add_argument("--masked_ssd_output", type=str, default=None)
+parser.add_argument("--masked_ssd_checkpoint_dir", type=str, default=None)
+parser.add_argument("--skip_post_unlearning_eval", action='store_true', default=False)
 
 parser.add_argument("--ptm_ckpt_batch_size", type=int, default=16)
 parser.add_argument("--weight_prune", type=bool, default=weight_prune)
@@ -102,27 +164,63 @@ parser.add_argument("--baseline_forget_training_epochs", type=int, default=1)
 parser.add_argument("--baseline_npo_beta", type=float, default=0.4)
 parser.add_argument("--baseline_npo_epoch", type=int, default=1)
 
+# 远程评分配置
+parser.add_argument("--use_remote_scoring", action='store_true', default=False,
+                    help="是否使用远程 API 进行评分")
+parser.add_argument("--remote_scoring_url", type=str, default="http://localhost:9192/v1",
+                    help="远程评分 API 地址，如 http://your-server:9192/v1")
 
 parser.add_argument("--this_run_id", type=str, default=time.strftime("%m%d_%H%M%S"))
 parser.add_argument("--this_run_description", type=str, default="")
+parser.add_argument("--export_candidate_paths", action='store_true', default=False)
+parser.add_argument("--export_candidate_paths_only", action='store_true', default=False)
+parser.add_argument("--candidate_num_paths", type=int, default=10)
+parser.add_argument("--candidate_per_layer_topk", type=int, default=5)
+parser.add_argument("--candidate_cross_modal_paths", type=int, default=20)
+parser.add_argument(
+    "--candidate_paths_output",
+    type=str,
+    default="/home/lucas/Desktop/CurrentReacher/MIP_fusion7/mip_workspace/outputs/paths/P_cand.jsonl",
+)
 
 args = parser.parse_args()
 
 
 
 def setup_seed(seed):
+    from transformers import set_seed
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     np.random.seed(seed)
     random.seed(seed)
     torch.backends.cudnn.deterministic = True
     set_seed(args.seed)
-    
-setup_seed(args.seed)
 
 def main():
+    if args.export_candidate_paths or args.export_candidate_paths_only:
+        summary = export_candidate_paths_from_cached_scores(args)
+        print(f"Exported candidate paths to {summary['output_path']}")
+        print(
+            f"text={summary['text_paths']}, vision={summary['vision_paths']}, "
+            f"cross_modal={summary['cross_modal_paths']}, total={summary['all_paths']}"
+        )
+        if args.export_candidate_paths_only:
+            return
+
+    from load_model import load_base_model, load_model, load_peft_model
+    from load_data import load_data_train,  load_data_retain, load_data_forget, load_data_finetune
+    from train_eval import train, evaluate_clf, evaluate_gen
+    from unlearning import ga_difference_training
+    from ours import our
+    from torch.utils.data import DataLoader, WeightedRandomSampler
+    from transformers import AutoProcessor
+
+    setup_seed(args.seed)
+
     model_path = f"{args.llm_directory}{args.model}"
     processor = AutoProcessor.from_pretrained(model_path, padding_side='left')
+    args.tokenizer = processor.tokenizer
+    args.processor = processor
     # forgetset, forget_loader, retainset, retain_loader = load_random_dataset(processor, args)
     forgetset_clf_eval, forgetset_gen_eval, forget_indices_eval = load_data_forget(processor, args)
     retainset_clf_eval, retainset_gen_eval, retain_indices_eval = load_data_retain(processor, args)
@@ -203,6 +301,24 @@ def main():
 
     else:
         assert False, f"Unknown unlearning method: {args.unlearning}"
+
+    if args.skip_post_unlearning_eval:
+        if args.use_masked_rmisu and args.masked_rmisu_checkpoint_dir:
+            processor.save_pretrained(args.masked_rmisu_checkpoint_dir)
+        if args.use_masked_ssd and args.masked_ssd_checkpoint_dir:
+            processor.save_pretrained(args.masked_ssd_checkpoint_dir)
+        if args.use_masked_rmisu and args.masked_rmisu_output:
+            try:
+                with Path(args.masked_rmisu_output).open("r", encoding="utf-8") as handle:
+                    masked_summary = json.load(handle)
+                for record in masked_summary.get("losses", []):
+                    intermediate_dir = record.get("intermediate_checkpoint_dir")
+                    if intermediate_dir:
+                        processor.save_pretrained(intermediate_dir)
+            except (OSError, json.JSONDecodeError) as exc:
+                print(f"Warning: failed to save processor for intermediate checkpoints: {exc}")
+        print("Skipping post-unlearning evaluation (--skip_post_unlearning_eval).")
+        return
 
     with torch.no_grad():
         with torch.no_grad():

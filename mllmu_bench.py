@@ -246,6 +246,7 @@ class MMLMU_Dataset(Dataset):
             images = []
             item_list = []
             for item in batch:
+                item_list.append(item)
                 # if self.train:
                 image = item['image']
                 image = image.resize((self.image_resize, self.image_resize))        
@@ -291,6 +292,7 @@ class MMLMU_Dataset(Dataset):
             images, texts = [], []
             item_list = []
             for item in batch:
+                item_list.append(item)
                 if self.train:
                     image = item['image']
                     image = image.resize((self.image_resize, self.image_resize))        
@@ -326,6 +328,7 @@ class MMLMU_Dataset(Dataset):
             messages = []
             item_list = []
             for item in batch:       
+                item_list.append(item)
                 message = [
                     {
                         "role": "system",
@@ -366,6 +369,7 @@ class MMLMU_Dataset(Dataset):
             texts = []
             item_list = []
             for item in batch:
+                item_list.append(item)
                 conversation = [
                     {
                         "role": "user", 

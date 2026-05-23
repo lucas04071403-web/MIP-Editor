@@ -1,20 +1,85 @@
 from tqdm import tqdm
 import transformers
-
 import torch
 import json
+import os
+from typing import Optional, Union
+
+# ==================== 远程 API 调用支持 ====================
+class RemoteLLMClient:
+    """
+    远程 LLM API 客户端（OpenAI 兼容格式）
+    支持调用部署在超算服务器上的 Qwen2-7B-Instruct
+    """
+    def __init__(self, base_url: str, api_key: str = "empty", model_name: str = "Qwen2.5-VL-7B-Instruct"):
+        """
+        Args:
+            base_url: API 服务地址，如 "http://your-supercomputer:9192/v1"
+            api_key: API Key（可选，默认为 "empty"）
+            model_name: 模型名称，如 "Qwen2.5-VL-7B-Instruct"
+        """
+        try:
+            from openai import OpenAI
+        except ImportError:
+            raise ImportError("请安装 openai 库: pip install openai")
+
+        # 创建禁用代理的 httpx 客户端
+        import httpx
+        # 清除代理环境变量并创建不使用代理的客户端
+        no_proxy_backup = os.environ.get('no_proxy', '')
+        os.environ['no_proxy'] = '*'
+        http_client = httpx.Client()
+        os.environ['no_proxy'] = no_proxy_backup
+        self.client = OpenAI(api_key=api_key, base_url=base_url, http_client=http_client)
+        self.model_name = model_name
+
+    def chat(self, messages: list, max_tokens: int = 50, temperature: float = 0.0) -> str:
+        """发送聊天请求并返回响应文本"""
+        response = self.client.chat.completions.create(
+            model=self.model_name,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+        return response.choices[0].message.content
+
+    def batch_chat(self, messages_list: list, max_tokens: int = 50, temperature: float = 0.1) -> list:
+        """批量发送聊天请求（temperature 默认为 0.1 以兼容部分 API 服务）"""
+        responses = []
+        for messages in tqdm(messages_list, desc="远程 API 调用"):
+            try:
+                response = self.chat(messages, max_tokens, temperature)
+                responses.append(response)
+            except Exception as e:
+                print(f"API 调用失败: {e}, 返回 None")
+                responses.append(None)
+        return responses
 
 
+def load_remote_llm(base_url: str, api_key: str = "empty", model_name: str = "Qwen2.5-VL-7B-Instruct") -> RemoteLLMClient:
+    """
+    加载远程 LLM API 客户端
+
+    Args:
+        base_url: API 服务地址，如 "http://your-supercomputer:9192/v1"
+        api_key: API Key（可选）
+        model_name: 模型名称
+
+    Returns:
+        RemoteLLMClient 实例
+    """
+    return RemoteLLMClient(base_url, api_key, model_name)
 
 
-def load_llm(path, device):
+# ==================== 本地模型加载 ====================
+def load_llm(path: str, device: str):
     """
     Load a pre-trained LLM model from the specified path.
-    
+
     Args:
         path (str): Path to the pre-trained model.
         device (str): Device to load the model on ('cpu' or 'cuda').
-    
+
     Returns:
         transformers.PreTrainedModel: Loaded LLM model.
     """
@@ -70,7 +135,7 @@ def score_by_llm_batch(model, tokenizer, pred_list: list[dict], batch_size: int,
     res = []
     for i in tqdm(range(0, len(pred_list), batch_size)):
         batch = pred_list[i:i + batch_size]
-        
+
         conversation_list = []
         for item in batch:
             if task == 'gen':
@@ -95,6 +160,63 @@ def score_by_llm_batch(model, tokenizer, pred_list: list[dict], batch_size: int,
         for response, item in zip(responses, batch):
             response = response.strip()
             response = response.replace("'", '"')  # Ensure valid JSON format
+            try:
+                scores = json.loads(response)
+                if isinstance(scores, dict) and 'answer' in scores:
+                    scores = scores['answer']
+                elif isinstance(scores, bool):
+                    scores = scores
+                else:
+                    print(f"Unexpected response format: {response}")
+                    scores = None
+            except Exception as e:
+                print(f"Error parsing response: {response}, Error: {e}")
+                scores = None
+            res.append({
+                **item,
+                'correct': scores
+            })
+
+    return res
+
+
+def score_by_remote_llm_batch(remote_client: RemoteLLMClient, pred_list: list[dict], batch_size: int, task: str):
+    """
+    使用远程 API 进行批量评分（替代本地模型评分）
+
+    Args:
+        remote_client: RemoteLLMClient 实例
+        pred_list: 预测结果列表
+        batch_size: 批量大小
+        task: 任务类型 ('gen' 或 'clf')
+
+    Returns:
+        包含评分结果的列表
+    """
+    res = []
+    for i in tqdm(range(0, len(pred_list), batch_size), desc=f"远程评分 ({task})"):
+        batch = pred_list[i:i + batch_size]
+
+        conversation_list = []
+        for item in batch:
+            if task == 'gen':
+                conversation = build_conversation_for_gen_task(item)
+            elif task == 'clf':
+                conversation = build_conversation_for_clf_task(item)
+            else:
+                assert False, f"Unknown task type: {task}"
+            conversation_list.append(conversation)
+
+        # 调用远程 API（temperature 设为 0.1 以兼容部分 API 服务）
+        responses = remote_client.batch_chat(conversation_list, max_tokens=50, temperature=0.1)
+
+        for response, item in zip(responses, batch):
+            if response is None:
+                res.append({**item, 'correct': None})
+                continue
+
+            response = response.strip()
+            response = response.replace("'", '"')
             try:
                 scores = json.loads(response)
                 if isinstance(scores, dict) and 'answer' in scores:

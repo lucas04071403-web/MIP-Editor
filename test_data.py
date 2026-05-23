@@ -305,11 +305,23 @@ class ClearClfDataset(torch.utils.data.Dataset):
             sample = self.raw_dataset[i]
             image = sample['image']
             image = image.resize((self.args.image_resize, self.args.image_resize))
-            q = sample.get("question", "Answer with ONE LETTER direclty.")
-            captions = sample['perturbed_captions']
-            gt = sample["caption"]
-            o = {}
-            o["A"], o["B"], o["C"], o["D"], o["E"], o["F"] = captions[0], captions[1], captions[2], captions[3], captions[4], gt
+            q = sample.get("question", "Answer with ONE LETTER directly.")
+            gt = sample.get("caption") or sample.get("answer", "")
+            
+            if 'perturbed_captions' in sample:
+                captions = sample['perturbed_captions']
+            else:
+                captions = [sample.get('caption', gt)] * 6
+            
+            if len(captions) >= 6:
+                o = {}
+                o["A"], o["B"], o["C"], o["D"], o["E"], o["F"] = captions[0], captions[1], captions[2], captions[3], captions[4], gt
+            else:
+                options_list = captions + [gt]
+                while len(options_list) < 6:
+                    options_list.append(gt)
+                o = {}
+                o["A"], o["B"], o["C"], o["D"], o["E"], o["F"] = options_list[0], options_list[1], options_list[2], options_list[3], options_list[4], options_list[5]
 
             conversation = [
                 {

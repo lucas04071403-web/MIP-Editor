@@ -157,10 +157,23 @@ def data_process_clf_clear(dataset, processor, model, args, data_type="train"):
     for idx in tqdm(range(len(dataset))):
         image = dataset[idx]["image"]
         image = image.resize((args.image_resize, args.image_resize))
-        q = dataset[idx].get("question", "Answer with ONE LETTER direclty.")
-        t = dataset[idx]["perturbed_captions"]
-        o = {}
-        o["A"], o["B"], o["C"], o["D"], o["E"], o["F"] = t[0], t[1], t[2], t[3], t[4], dataset[idx]["caption"]
+        q = dataset[idx].get("question", "Answer with ONE LETTER directly.")
+        gt = dataset[idx].get("caption") or dataset[idx].get("answer", "")
+        
+        if 'perturbed_captions' in dataset[idx]:
+            t = dataset[idx]["perturbed_captions"]
+        else:
+            t = [gt] * 6
+        
+        if len(t) >= 6:
+            o = {}
+            o["A"], o["B"], o["C"], o["D"], o["E"], o["F"] = t[0], t[1], t[2], t[3], t[4], gt
+        else:
+            options_list = list(t) + [gt]
+            while len(options_list) < 6:
+                options_list.append(gt)
+            o = {}
+            o["A"], o["B"], o["C"], o["D"], o["E"], o["F"] = options_list[0], options_list[1], options_list[2], options_list[3], options_list[4], options_list[5]
         conversation = [
             {
                 "role": "user", 
@@ -808,6 +821,9 @@ def vb_at_layer(llm, layer):
 
 def freeze_parameters(model, multi_idxs_forget_visual, text_idxs_forget_model, apply_to_visual=True):
     model.requires_grad_(False)
+    # 清理 GPU 缓存以释放内存
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     for layer, fo_text_idx in zip(range(len(text_idxs_forget_model)), text_idxs_forget_model):
         # fo_idx = fo_mul_idx + fo_text_idx
         fo_idx = fo_text_idx

@@ -1,0 +1,43 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments and local env files
+.env
+.env.*
+.venv/
+venv/
+env/
+
+# Notebooks and editor metadata
+.ipynb_checkpoints/
+.vscode/
+.idea/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+Untitled
+
+# Large ML artifacts
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.ckpt
+*.onnx
+
+# Local datasets, models, checkpoints, and experiment outputs
+mip_workspace/
+outputs/
+checkpoints/
+model_caches/
+datasets/
+llms/
+wandb/
+runs/

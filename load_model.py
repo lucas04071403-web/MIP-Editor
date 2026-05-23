@@ -72,6 +72,26 @@ def load_peft_model(args, trainable=False, identifier=""):
     elif args.model == "llava-1.5-7b-hf":
         model = LlavaForConditionalGeneration.from_pretrained(model_path, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True)
 
-    model = PeftModel.from_pretrained(model, peft_path, is_trainable=trainable)
+    import os
+    if os.path.exists(peft_path) or os.path.exists(peft_path.replace('.pth', '')):
+        model = PeftModel.from_pretrained(model, peft_path, is_trainable=trainable)
+    else:
+        print(f"Warning: PEFT checkpoint not found at {peft_path}, applying fresh LoRA config")
+        num_layers = model.config.num_hidden_layers if hasattr(model.config, 'num_hidden_layers') else model.config.text_config.num_hidden_layers
+        pattern = r'layers'
+        lora_config = LoraConfig(
+            task_type=TaskType.CAUSAL_LM,
+            inference_mode=False,
+            r=8,
+            lora_alpha=16,
+            lora_dropout=0.1,
+            target_modules=[
+                "q_proj", "k_proj", "v_proj", "o_proj",
+                "up_proj", "gate_proj", "down_proj"
+            ],
+            layers_pattern=pattern,
+            layers_to_transform=list(range(num_layers)),
+        )
+        model = get_peft_model(model, lora_config)
     model.to(args.device)
     return model
